@@ -161,6 +161,8 @@ class RadianceCluster (
     twoPortMeta = p(L1TwoPortMetaKey),
     preciseVictimNack = p(L1PreciseVictimNackKey),
     multiMissPerSet = p(L1MultiMissKey),
+    // stores go on to the L2 and a store miss allocates nothing (needs the incoherent L1)
+    writeThrough = p(L1WriteThroughKey) && l1Incoherent,
   )
   val l1Q = p.alterMap(Map(TileVisibilityNodeKey -> visibilityNode))
   val l1cache: LazyModule =

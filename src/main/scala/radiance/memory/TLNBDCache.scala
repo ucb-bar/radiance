@@ -54,6 +54,8 @@ case class TLNBDCacheParams(
   // A core starts this cache's flush through a CacheFlushNode. Without it the flush register at flushAddr
   // is the only way to start a flush.
   coreFlush: Boolean = true,
+  // Write-through, no write-allocate (incoherent caches only); see MuonNonBlockingDCacheModule "write-through".
+  writeThrough: Boolean = false,
 ) {
   // the response landing pad must be able to absorb every outstanding request
   def landingPadDepth: Int = (cache.nMSHRs max inFlightReqs) + 1
@@ -146,7 +148,7 @@ class TLNBDCache(val params: TLNBDCacheParams)
 
   val nbdCache = LazyModule(new MuonNonBlockingDCache(params.id, params.flushAddr.isDefined, params.cleanRelease,
     params.incoherent, params.refillForwardSlots, params.prefetchDistance > 0, params.twoPortMeta,
-    params.preciseVictimNack && params.incoherent, params.multiMissPerSet)(q))
+    params.preciseVictimNack && params.incoherent, params.multiMissPerSet, params.writeThrough)(q))
 
   val outNode = nbdCache.node
   override lazy val module = new TLNBDCacheModule(this)(q)
@@ -435,3 +437,7 @@ case object L1MultiMissKey extends org.chipsalliance.cde.config.Field[Boolean](f
 /** The L0d connects to the cluster L1 without the line fragmenter and the response reorder buffer when the
   * L0d and L1 lines are equal (MuonTile). */
 case object L0dUnorderedKey extends org.chipsalliance.cde.config.Field[Boolean](false)
+/** The Muon L0d is write-through, no write-allocate (TLNBDCacheParams.writeThrough). */
+case object L0dWriteThroughKey extends org.chipsalliance.cde.config.Field[Boolean](false)
+/** The incoherent cluster L1 is write-through, no write-allocate (TLNBDCacheParams.writeThrough). */
+case object L1WriteThroughKey extends org.chipsalliance.cde.config.Field[Boolean](false)

@@ -205,6 +205,18 @@ class WithRadianceHBMCaches extends Config(
     l1InFlight = Some(16), l1MSHRs = Some(64))
 )
 
+/** Write-through, no write-allocate L0d (L0dWriteThroughKey): every store goes on to the cluster L1 as a
+  * PutPartialData and a store miss fetches nothing. Needs the incoherent L0d (WithL0dFastMiss). */
+class WithL0dWriteThrough(enable: Boolean = true) extends Config((site, here, up) => {
+  case L0dWriteThroughKey => enable
+})
+
+/** Write-through, no write-allocate cluster L1 (L1WriteThroughKey; incoherent L1 only): every store goes on to
+  * the L2 as a PutPartialData and a store miss allocates no MSHR. */
+class WithL1WriteThrough(enable: Boolean = true) extends Config((site, here, up) => {
+  case L1WriteThroughKey => enable
+})
+
 /** The L0d takes L1 responses in any order (L0dUnorderedKey; needs equal L0d and L1 lines). */
 class WithL0dUnordered(enable: Boolean = true) extends Config((site, here, up) => {
   case L0dUnorderedKey => enable

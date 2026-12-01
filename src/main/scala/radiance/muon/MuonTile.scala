@@ -321,6 +321,7 @@ class MuonTile(
         // incoherent cluster L1; see radiance.memory.L0dFastMissKey
         incoherent = p(radiance.memory.L0dFastMissKey),
         refillForwardSlots = if (p(radiance.memory.L0dFastMissKey)) p(radiance.memory.L1RefillForwardKey) else 0,
+        writeThrough = p(radiance.memory.L0dWriteThroughKey),
       )))
       l0d.flushNode.get := dFlushMaster
       (l0d.outNode, l0d.inNode, l0d.flushRegNode)

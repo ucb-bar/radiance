@@ -292,7 +292,8 @@ class MuonNonBlockingDCache(staticIdForMetadataUseOnly: Int,
                             val prefetchTrigger: Boolean = false,
                             val twoPortMeta: Boolean = false,
                             val preciseVictimNack: Boolean = false,
-                            val multiMissPerSet: Boolean = false)(implicit p: Parameters)
+                            val multiMissPerSet: Boolean = false,
+                            val writeThrough: Boolean = false)(implicit p: Parameters)
   extends HellaCache(staticIdForMetadataUseOnly) {
 
   override lazy val module = new MuonNonBlockingDCacheModule(this)
@@ -486,7 +487,11 @@ class MuonNonBlockingDCacheModule(outer: MuonNonBlockingDCache) extends HellaCac
   val s2_tag_match = s2_tag_match_way.orR
   val s2_hit_state = Mux1H(s2_tag_match_way, wayMap((w: Int) => RegEnable(meta.io.resp(w).coh, s1_clk_en)))
   val (s2_has_permission, _, s2_new_hit_state) = s2_hit_state.onAccess(s2_req.cmd)
-  val s2_hit = s2_tag_match && s2_has_permission && s2_hit_state === s2_new_hit_state
+  // write-through (see "write-through" below): a plain store hits any valid line, never changes its metadata,
+  // and a store miss allocates nothing
+  val s2_wt_store = outer.writeThrough.B && s2_req.cmd === M_XWR
+  val s2_hit = s2_tag_match && (s2_wt_store || s2_has_permission && s2_hit_state === s2_new_hit_state)
+  val s2_wt_miss = s2_wt_store && !s2_tag_match
 
   // load-reserved/store-conditional
   val lrsc_count = RegInit(0.U)
@@ -568,7 +573,8 @@ class MuonNonBlockingDCacheModule(outer: MuonNonBlockingDCache) extends HellaCac
   }
 
   // miss handling
-  mshrs.io.req.valid := s2_valid_masked && !s2_hit && (isPrefetch(s2_req.cmd) || isRead(s2_req.cmd) || isWrite(s2_req.cmd))
+  mshrs.io.req.valid := s2_valid_masked && !s2_hit && !s2_wt_store &&
+                        (isPrefetch(s2_req.cmd) || isRead(s2_req.cmd) || isWrite(s2_req.cmd))
   mshrs.io.req.bits.viewAsSupertype(new Replay) := s2_req.viewAsSupertype(new HellaCacheReq)
   mshrs.io.req.bits.tag_match := s2_tag_match
   mshrs.io.req.bits.old_meta := Mux(s2_tag_match, L1Metadata(s2_repl_meta.tag, s2_hit_state), s2_repl_meta)
@@ -702,7 +708,7 @@ class MuonNonBlockingDCacheModule(outer: MuonNonBlockingDCache) extends HellaCac
     prober.io.mshr_rdy := mshrs.io.probe_rdy && !mshrs.probeMetaPending && !crProbeHit
 
     TLArbiter.lowest(edge, tl_out.c, wb.io.release, prober.io.rep, crQueue.io.deq)
-  } else {
+  } else if (!outer.writeThrough) {
     TLArbiter.lowest(edge, tl_out.c, wb.io.release, prober.io.rep)
   }
 
@@ -743,6 +749,69 @@ class MuonNonBlockingDCacheModule(outer: MuonNonBlockingDCache) extends HellaCac
   }
   val wb_dirty_idx = RegEnable(dirtyIdx(wb.io.req.bits.idx, wb.io.req.bits.way_en), wb.io.req.fire)
   release_mask := dirty_mask(wb_dirty_idx)
+
+  // write-through (TLNBDCacheParams.writeThrough)
+  //
+  // Every plain store leaves the cache: a store hit also writes the line (s3, as before), a store miss allocates
+  // no MSHR and fetches nothing. The core is answered in s2 (posted store). The store goes out as a ReleaseData
+  // on the C channel carrying the store's byte mask on release_mask; TLCToTLULNode turns it into a PutPartialData
+  // on the release half of the source space (FIX 12) and its AccessAck back into a ReleaseAck. No line ever
+  // becomes dirty, so the MSHRs, the prober and the flush unit never release: the C channel, its ids and
+  // releaseOutstanding (FIX 10, which the flush waits on) belong to the write-through stores alone.
+  // Ordering: a store waits in a small FIFO (wtN entries) until its C beat fires; a load or prefetch miss to a line
+  // with a store in the FIFO is nacked (its Get must not pass the Put); a store to a set with a live MSHR is nacked
+  // (as a hit is), so no store lands in a line being refilled. Each store holds a C id (0 until nMSHRs) until
+  // its ReleaseAck. A fence waits for both (store_pending, and the flush's releaseOutstanding).
+  val wtIdle = WireDefault(true.B)
+  val wtEnqReady = WireDefault(true.B)
+  val wtLineMatch = WireDefault(false.B)
+  if (outer.writeThrough) {
+    require(outer.incoherent && !outer.cleanRelease, "write-through needs an incoherent cache without clean releases")
+    require(coreDataBytes == cacheBlockBytes, "write-through sends the request's data and mask as one line")
+    val wtN = 4
+    val wtLine = Reg(Vec(wtN, UInt((paddrBits - blockOffBits).W)))
+    val wtData = Reg(Vec(wtN, UInt((cacheBlockBytes * 8).W)))
+    val wtMask = Reg(Vec(wtN, UInt(cacheBlockBytes.W)))
+    val wtVal = RegInit(0.U(wtN.W))
+    val wtEnqPtr = RegInit(0.U(log2Ceil(wtN).W))
+    val wtDeqPtr = RegInit(0.U(log2Ceil(wtN).W))
+    val wtBusy = RegInit(0.U(cfg.nMSHRs.W))           // C ids awaiting their ReleaseAck
+    val wtSrcOH = PriorityEncoderOH(~wtBusy)
+    val wtSrc = OHToUInt(wtSrcOH)
+
+    wtEnqReady := !wtVal(wtEnqPtr)
+    wtLineMatch := (0 until wtN).map(i => wtVal(i) && wtLine(i) === blockOf(s2_req.addr)).reduce(_ || _)
+    val wtEnq = s2_valid_masked && s2_wt_store
+    when (wtEnq) {
+      wtLine(wtEnqPtr) := blockOf(s2_req.addr)
+      wtData(wtEnqPtr) := s2_req.data
+      wtMask(wtEnqPtr) := s2_req.mask
+      wtEnqPtr := wtEnqPtr + 1.U
+    }
+
+    tl_out.c.valid := wtVal(wtDeqPtr) && !wtBusy.andR
+    tl_out.c.bits := edge.Release(fromSource = wtSrc, toAddress = wtLine(wtDeqPtr) << blockOffBits,
+                                  lgSize = lgCacheBlockBytes.U, shrinkPermissions = TLPermissions.TtoT,
+                                  data = wtData(wtDeqPtr))._2
+    release_mask := wtMask(wtDeqPtr)
+    val wtDeq = tl_out.c.fire
+    when (wtDeq) { wtDeqPtr := wtDeqPtr + 1.U }
+    wtVal := (wtVal | Mux(wtEnq, UIntToOH(wtEnqPtr, wtN), 0.U)) & ~Mux(wtDeq, UIntToOH(wtDeqPtr, wtN), 0.U)
+
+    val wtAck = tl_out.d.fire && tl_out.d.bits.opcode === TLMessages.ReleaseAck
+    wtBusy := (wtBusy | Mux(wtDeq, wtSrcOH, 0.U)) &
+              ~Mux(wtAck, UIntToOH(tl_out.d.bits.source(log2Up(cfg.nMSHRs) - 1, 0), cfg.nMSHRs), 0.U)
+    assert(!wtAck || tl_out.d.bits.source < cfg.nMSHRs.U, "write-through ReleaseAck outside the store id range")
+    assert(!wtAck || (wtBusy >> tl_out.d.bits.source)(0), "write-through ReleaseAck names an id that is not live")
+    // ReleaseAcks are the stores'; the MSHRs see grants only
+    mshrs.io.mem_grant.valid := tl_out.d.fire && !wtAck
+
+    wb.io.release.ready := false.B
+    prober.io.rep.ready := false.B
+    assert(!wb.io.release.valid && !prober.io.rep.valid && !wbArb.io.out.valid,
+      "write-through: no line is dirty, so nothing may be written back")
+    wtIdle := !wtVal.orR && !wtBusy.orR
+  }
 
   // store->load bypassing
   val s4_valid = RegNext(s3_valid, false.B)
@@ -790,8 +859,12 @@ class MuonNonBlockingDCacheModule(outer: MuonNonBlockingDCache) extends HellaCac
   val s2_nack_victim =
     if (outer.preciseVictimNack) s2_hit && (mshrs.reservedWays & s2_tag_match_way).orR
     else s2_hit && mshrs.io.secondary_miss
-  val s2_nack_miss = !s2_hit && !mshrs.io.req.ready
-  val s2_nack = s2_nack_hit || s2_nack_victim || s2_nack_miss || s2_probe_conflict || s2_cr_conflict
+  val s2_nack_miss = !s2_hit && !s2_wt_store && !mshrs.io.req.ready
+  // write-through: a store waits for a FIFO slot and for any live MSHR of its set; a miss waits for the stores
+  // to its line to leave
+  val s2_nack_wt = s2_wt_store && (!wtEnqReady || s2_wt_miss && mshrs.io.secondary_miss) ||
+                   !s2_wt_store && !s2_hit && wtLineMatch
+  val s2_nack = s2_nack_hit || s2_nack_victim || s2_nack_miss || s2_probe_conflict || s2_cr_conflict || s2_nack_wt
   s2_valid_masked := s2_valid && !s2_nack && !io.cpu.s2_kill
 
   val s2_recycle_ecc = (s2_valid || s2_replay) && s2_hit && s2_data_correctable
@@ -807,7 +880,7 @@ class MuonNonBlockingDCacheModule(outer: MuonNonBlockingDCache) extends HellaCac
   }
 
   val cache_resp = Wire(Valid(new HellaCacheResp))
-  cache_resp.valid := (s2_replay || s2_valid_masked && s2_hit) && !s2_data_correctable
+  cache_resp.valid := (s2_replay || s2_valid_masked && (s2_hit || s2_wt_miss)) && !s2_data_correctable
   cache_resp.bits.addr := s2_req.addr
   cache_resp.bits.idx.foreach(_ := s2_req.idx.get)
   cache_resp.bits.tag := s2_req.tag
@@ -919,8 +992,8 @@ class MuonNonBlockingDCacheModule(outer: MuonNonBlockingDCache) extends HellaCac
     t.bits := s2_req.addr
   }
 
-  io.cpu.ordered := mshrs.io.fence_rdy && !s1_valid && !s2_valid
-  io.cpu.store_pending := mshrs.io.store_pending
+  io.cpu.ordered := mshrs.io.fence_rdy && !s1_valid && !s2_valid && wtIdle
+  io.cpu.store_pending := mshrs.io.store_pending || !wtIdle
   io.cpu.replay_next := (s1_replay && s1_read) || mshrs.io.replay_next
 
   val s1_xcpt_valid = dtlb.io.req.valid && !s1_nack
@@ -972,7 +1045,7 @@ class MuonNonBlockingDCacheModule(outer: MuonNonBlockingDCache) extends HellaCac
     // a second start (e.g. the finish-triggered flush landing on a software MMIO flush) must wait
     // for the running flush to complete instead of tripping the unit's "already flushing" assert
     val ready_to_flush = mshrs.io.fence_rdy && !io.cpu.store_pending && !s1_valid && !s2_valid &&
-                         !flush.io.busy && (releaseOutstanding === 0.U)
+                         !flush.io.busy && (releaseOutstanding === 0.U) && wtIdle
     when (preflushing && ready_to_flush) {
       preflushing := false.B
       flush.io.flush := true.B
@@ -990,7 +1063,7 @@ class MuonNonBlockingDCacheModule(outer: MuonNonBlockingDCache) extends HellaCac
     // the unit is busy no MSHR can have a release outstanding (Fix 10 establishes this), so such an ack
     // is necessarily one of the flush unit's; the unit asserts that the id is live.
     val flushAck = tl_out.d.fire && (tl_out.d.bits.opcode === TLMessages.ReleaseAck) &&
-                   (tl_out.d.bits.source < cfg.nMSHRs.U)
+                   (tl_out.d.bits.source < cfg.nMSHRs.U) && !outer.writeThrough.B
     flush.io.wb_resp_fire := flush.io.busy && flushAck
     flush.io.wb_resp_source := tl_out.d.bits.source
     assert(!(flush.io.busy && tl_out.d.fire) || flushAck,
