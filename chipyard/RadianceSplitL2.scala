@@ -58,7 +58,11 @@ object RadianceInclusiveCacheFactory {
     innerBuffer.node :*= filter.node
     l2.node :*= innerBuffer.node
     outerBuffer.node :*= l2.node
-    cork.node :*= outerBuffer.node
+    // a system bus narrower than the memory bus (WithNarrowSystemBus): widen the slice's outer side back to the memory
+    // bus width before the cork, so a refill stays one beat there (see WithRadianceHBMCaches' WithMemoryBusBeatBytes)
+    val mbusBeat = context.tlBusWrapperLocationMap(MBUS).beatBytes
+    if (sbus.beatBytes < mbusBeat) cork.node :*= TLWidthWidget(sbus.beatBytes) :*= outerBuffer.node
+    else cork.node :*= outerBuffer.node
 
     l2.ctrls.foreach {
       _.ctrlnode := cbus.coupleTo(s"l2_${spec.name}_ctrl") { TLBuffer(1) := TLFragmenter(cbus, Some("LLCCtrl")) := _ }

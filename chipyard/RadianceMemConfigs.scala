@@ -216,6 +216,20 @@ class WithL0dUnordered(enable: Boolean = true) extends Config((site, here, up) =
   case L0dUnorderedKey => enable
 })
 
+/** Number of GPU L2 slices (the "gpu" cache of the split L2): GPU memory split into `slices` contiguous equal regions,
+  * each slice keeping its channelsPerSlice. The DRAM channels (WithRadianceRegionMem) and the address hash
+  * (WithGPUAddressHash, kernels built with MU_ADDR_HASH_SLICES = slices * channelsPerSlice) follow. */
+class WithGPUL2Slices(slices: Int) extends Config((site, here, up) => {
+  case radiance.subsystem.SplitL2Key => up(radiance.subsystem.SplitL2Key).map(s => s.copy(caches = s.caches.map(c =>
+    if (c.name == "gpu") {
+      require(slices > 0 && (slices & (slices - 1)) == 0, s"WithGPUL2Slices: slices must be a power of two, got $slices")
+      val gpu = site(radiance.subsystem.GPUMemory).get
+      val stripe = gpu.size / slices
+      c.copy(regions = Seq.tabulate(slices)(i =>
+        freechips.rocketchip.diplomacy.AddressSet(gpu.address + i * stripe, stripe - 1)))
+    } else c)))
+})
+
 /** GPU L2 slice geometry (the "gpu" cache of the split L2): capacity per slice and ways. The inclusive cache
   * holds one active MSHR per set, so more sets dilute same-set misses. */
 class WithGPUL2Geometry(kBPerSlice: Int, ways: Int) extends Config((site, here, up) => {

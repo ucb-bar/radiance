@@ -417,8 +417,10 @@ class WithRadianceMxGemmini(location: HierarchicalLocation, crossing: RocketCros
         tile_latency = 0,
         mesh_output_delay = 1,
         acc_latency = 3,
-        dma_maxbytes = up(CacheBlockBytes),
-        dma_buswidth = up(CacheBlockBytes) * 8,
+        // site, not up: the cache-line fragments (e.g. WithRadianceHBMCaches, 64 B) sit left of this one in the
+        // FireSim configs, and up() saw the base config's 32 B -> 32 B DMA Gets, two per 64 B line
+        dma_maxbytes = site(CacheBlockBytes),
+        dma_buswidth = site(CacheBlockBytes) * 8,
         tl_ext_mem_base = clusterParams.baseAddr, // TODO: no longer need this with address rewriting
         sp_banks = smKey.numBanks,
         sp_capacity = CapacityInKilobytes(smKey.size >> 10),
@@ -548,7 +550,7 @@ class WithRadianceCluster(
   case TLNetworkTopologyLocated(InCluster(`clusterId`)) => List(
     RadianceClusterBusTopologyParams(
       clusterId = clusterId,
-      csbus = site(SystemBusKey),
+      csbus = site(ClusterBusBeatBytesKey).map(b => site(SystemBusKey).copy(beatBytes = b)).getOrElse(site(SystemBusKey)),
       ccbus = site(ControlBusKey).copy(errorDevice = None),
       coherence = site(ClusterBankedCoherenceKey(clusterId))
     )
@@ -591,7 +593,7 @@ class WithCoalescer(nNewSrcIds: Int = 8, enable : Boolean = true) extends Config
       case None => (1,1)
     }
 
-    val sbusWidthInBytes = site(SystemBusKey).beatBytes
+    val sbusWidthInBytes = site(ClusterBusBeatBytesKey).getOrElse(site(SystemBusKey).beatBytes) // the cluster bus
     // FIXME: coalescer fails to instantiate with 4-byte bus
     require(sbusWidthInBytes > 2,
       "FIXME: coalescer currently doesn't instantiate with 4-byte sbus")
