@@ -14,11 +14,11 @@ case object ClusterBusBeatBytesKey extends Field[Option[Int]](None)
 case class WidthAdaptedMasterPortParams(inner: HierarchicalElementPortParamsLike, beatBytes: Int)
     extends HierarchicalElementPortParamsLike {
   def where: TLBusWrapperLocation = inner.where
-  def injectNode(context: Attachable)(implicit p: Parameters): TLNode = {
-    val w = TLWidthWidget(beatBytes)
-    w :=* inner.injectNode(context)
-    w
-  }
+  // Return the composite handle (inward = the inner port's input, outward = the widget's output). Returning only the
+  // widget connected the cluster straight into it and left the inner chain (e.g. HashedMasterPortParams' address hash)
+  // with no inputs, so diplomacy dropped it: GPU accesses reached the L2 slices unhashed.
+  def injectNode(context: Attachable)(implicit p: Parameters): TLNode =
+    TLWidthWidget(beatBytes) :=* inner.injectNode(context)
 }
 
 /** Narrow the system bus (the network between the clusters and the L2 slices) to `sbusBits` while the clusters keep

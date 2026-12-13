@@ -22,12 +22,16 @@ case class LoadStoreUnitParams(
     val numSharedLdqEntries: Int = 16, // limited to 16 decoded shared load insts per warp
     val numSharedStqEntries: Int = 16, // limited to 16 decoded shared store insts per warp
 
-    // data queue depths
-    val loadDataEntries: Int = 16, // limited to 16 in-flight / waiting to writeback load requests
+    // data queue depths (per core, shared by all warps).  Was 16 / 8 / 16: with 16 load-data entries a
+    // core had at most 16 coalesced warp loads (16 x 64 B) in flight, half of what its L0d takes (32
+    // MSHRs / in flight on the HBM configs), and the loads waiting for a load-data entry each held an
+    // address entry, so with 4 warps x 8 unrolled loads every address entry was taken and no other
+    // memory op (e.g. the shared-memory stores of the same loop) could even reserve.
+    val loadDataEntries: Int = 32, // limited to 32 in-flight / waiting to writeback load requests
                                    // shared across num{Global,Shared}LdqEntries
-    val storeDataEntries: Int = 8, // limited to 8 unissued store requests
+    val storeDataEntries: Int = 16, // limited to 16 unissued store requests
                                    // shared across num{Global,Shared}StqEntries
-    val addressEntries: Int = 16,  // limited to 16 unissued memory requests
+    val addressEntries: Int = 32,  // limited to 32 unissued memory requests
                                    // shared across all metadata queues
 
     // implementation details
@@ -36,6 +40,13 @@ case class LoadStoreUnitParams(
     // purely performance optimizations; turn off if bad things are happening
     val smemDoesntReorder: Boolean = true, // see comment above LSQMemUpdate
     val fastHeadUpdate: Boolean = true,    // allow logical head to update on same cycle as memUpdate / memResponse
+    // Allocation-aware arbitration: (1) the memory-request arbiter only offers a load / atomic while a
+    // load-data entry is free, so a load that cannot allocate one no longer blocks every other queue
+    // (stores, and shared-memory requests of other warps) until some load writes back; (2) the
+    // reservation arbiter only picks a warp whose op can get its address (and store-data) entry now, so
+    // a store waiting for store data no longer blocks a load that could reserve.  Ordering is unchanged:
+    // it is enforced per warp by the LDQ/STQ head/tail snapshots, not by the arbiters.
+    val allocAwareArbitration: Boolean = true,
 ) {
     private val depths = Seq(
         numGlobalLdqEntries,
@@ -309,8 +320,11 @@ class LoadStoreQueue(implicit p: Parameters) extends CoreModule()(p) with HasDeb
         }
         
         val receivedMemResponse = Flipped(Valid(new LSQMemReturnReq))
-        
-        val writebackReq = Decoupled(new LSQWritebackReq) 
+
+        val writebackReq = Decoupled(new LSQWritebackReq)
+
+        // a load-data entry is free (allocAwareArbitration)
+        val loadDataFree = Input(Bool())
 
         // used to flush LSU
         val sharedQueuesEmpty = Output(Bool())
@@ -757,9 +771,19 @@ class LoadStoreQueue(implicit p: Parameters) extends CoreModule()(p) with HasDeb
 
     io.sendMemRequest.req :<>= memReqArbiter.io.out
 
+    // allocAwareArbitration: a request that needs a load-data entry (any load, an atomic from a store
+    // queue) is offered only while one is free.  The RR arbiter picks among valid inputs without looking
+    // at ready, so an offered load that the request generator refuses for lack of load data would stay
+    // chosen and stall every other queue.  Both valid and ready are gated: the arbiter may grant an
+    // input whose valid is low.
     (memReqArbiter.io.in zip (shmemLoadQueues ++ shmemStoreQueues ++ globalLoadQueues ++ globalStoreQueues)).foreach(x => {
         val (arbPort, queue) = x
-        arbPort :<>= queue.io.sendMemRequest.req
+        val req = queue.io.sendMemRequest.req
+        val needsLoadData = if (queue.loadQueue) true.B else MemOp.isAtomic(req.bits.op)
+        val offer = !muonParams.lsu.allocAwareArbitration.B || !needsLoadData || io.loadDataFree
+        arbPort.valid := req.valid && offer
+        arbPort.bits := req.bits
+        req.ready := arbPort.ready && offer
     })
 
     for (queue <- allQueues) {
@@ -1138,7 +1162,16 @@ class LoadStoreUnit(implicit p: Parameters) extends CoreModule()(p) with HasLoad
     // per cycle, and in a load-dense loop that port is close to saturated; a fixed lowest-warp-first
     // grant then makes the highest warps lose most cycles and finish last.  The pointer has a reset
     // value so the arbitration order does not depend on random register initialization.
-    val reservationCandidates = coreReservationValids & queueReservationReadys
+    // allocAwareArbitration: only warps whose op can get its SRAM entries now are candidates (a fence
+    // needs none, a store / atomic an address and a store-data entry, anything else an address entry),
+    // so a warp that cannot allocate does not hold the grant while another one could reserve
+    val reservationCanAllocate = Cat(io.coreReservations.map { r =>
+        val op = r.req.bits.op
+        val needsStoreData = MemOp.isStore(op) || MemOp.isAtomic(op)
+        !muonParams.lsu.allocAwareArbitration.B || MemOp.isFence(op) ||
+            (addressTmaskAllocator.io.hasFree && (!needsStoreData || storeDataAllocator.io.hasFree))
+    }.reverse)
+    val reservationCandidates = coreReservationValids & queueReservationReadys & reservationCanAllocate
     val lastReservedWarp = RegInit(0.U(log2Ceil(muonParams.numWarps).W))
     val aboveLast = ~((UIntToOH(lastReservedWarp, muonParams.numWarps) << 1) - 1.U)(muonParams.numWarps - 1, 0)
     val candidatesAbove = reservationCandidates & aboveLast
@@ -1417,6 +1450,7 @@ class LoadStoreUnit(implicit p: Parameters) extends CoreModule()(p) with HasLoad
     loadDataAllocator.io.allocate := reqGen.io.allocateLoadData
     reqGen.io.allocatedLoadDataIndex := loadDataAllocator.io.allocatedIndex
     reqGen.io.allocatorHasFree := loadDataAllocator.io.hasFree
+    loadStoreQueues.io.loadDataFree := loadDataAllocator.io.hasFree
 
     storeDataAllocator.io.deallocate := reqGen.io.deallocateStoreData
     storeDataAllocator.io.deallocateIndex := reqGen.io.deallocateStoreDataIndex

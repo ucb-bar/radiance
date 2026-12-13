@@ -362,7 +362,9 @@ class WithRadianceGemmini(location: HierarchicalLocation, crossing: RocketCrossi
 class WithRadianceMxGemmini(location: HierarchicalLocation, crossing: RocketCrossingParams,
                             dim: Int, accSizeInKB: Int, tileSize: (Int, Int, Int),
                             baseConfig: GemminiArrayConfig[MxFloat, Float, Float] = GemminiMxFPConfigs.defaultMxFPConfig,
-                            lookupTable: Option[GemminiLUTConfig] = Some(GemminiLUTConfig()))
+                            lookupTable: Option[GemminiLUTConfig] = Some(GemminiLUTConfig()),
+                            cmdQueueEntries: Int = WithRadianceMxGemmini.defaultCmdQueueEntries,
+                            rsEntriesSt: Int = WithRadianceMxGemmini.defaultRsEntriesSt)
   extends Config((site, _, up) => {
 
   case TilesLocated(`location`) => {
@@ -425,6 +427,17 @@ class WithRadianceMxGemmini(location: HierarchicalLocation, crossing: RocketCros
         sp_banks = smKey.numBanks,
         sp_capacity = CapacityInKilobytes(smKey.size >> 10),
         acc_capacity = CapacityInKilobytes(accSizeInKB),
+        // RoCC command FIFO in front of the loop unrollers (raw_cmd_q). The issuing Muon thread pushes each command
+        // as 5 MMIO stores (~50 cycles), so with gemmini's default of 2 entries every command queued behind a blocked
+        // one (a non-loop command waiting for older loops to unroll, a LOOP_WS waiting for a loop slot) reached the
+        // loop unit only at the producer's pace once the head unblocked, with the mesh idle meanwhile. A deeper FIFO
+        // lets the producer queue a whole matmul step ahead. Command order and the loop unit's gating are unchanged,
+        // and BUSY already covers a non-empty FIFO.
+        cmd_queue_entries = cmdQueueEntries,
+        // RS store queue: a matmul's loop slot frees once all its C stores are queued (LoopMatmul st_completed), so a
+        // deeper queue lets the next loop configure and unroll its computes behind the last ones of this loop, with the
+        // stores draining under it. The stores' ordering (RS deps; stores still serialize on completion) is unchanged.
+        reservation_station_entries_st = rsEntriesSt,
       ),
       tileId = idOffset,
       tileSize = Left(tileSize),
@@ -454,6 +467,14 @@ class WithRadianceMxGemmini(location: HierarchicalLocation, crossing: RocketCros
 }
 
 object WithRadianceMxGemmini {
+  // gemmini's GemminiArrayConfig default is 2 (rocket RoCC, where the core issues a command per cycle)
+  val defaultCmdQueueEntries = 16
+  // reservation-station store queue (gemmini default 4, the MX template inherits it). A loop holds its loop-unit slot
+  // until its last store command is in this queue, so with 4 entries an 8-store BF16 C tile (64x128 or 128x64) kept
+  // its slot until four stores had executed, ~260 cycles past its last compute, and the next matmul could not be
+  // configured meanwhile. 16 = the ex queue's depth: it leaves res_max_per_type, and so every ROB id width, unchanged.
+  val defaultRsEntriesSt = 16
+
   def crossing(location: HierarchicalLocation) = RocketCrossingParams(
     master = HierarchicalElementMasterPortParams.locationDefault(location),
     slave = HierarchicalElementSlavePortParams.locationDefault(location),

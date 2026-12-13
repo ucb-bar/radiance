@@ -54,6 +54,10 @@ case class TLNBDCacheParams(
   // A core starts this cache's flush through a CacheFlushNode. Without it the flush register at flushAddr
   // is the only way to start a flush.
   coreFlush: Boolean = true,
+  // A plain store miss that writes every byte of its line allocates the line without fetching it
+  // (MuonNonBlockingDCacheModule "full-line write misses"). Used only where the cache is a TL-UL client
+  // (TLULNBDCache: its Acquire is a plain Get, so skipping it gives up no permission).
+  fullLineWriteNoFetch: Boolean = true,
 ) {
   // the response landing pad must be able to absorb every outstanding request
   def landingPadDepth: Int = (cache.nMSHRs max inFlightReqs) + 1
@@ -88,7 +92,9 @@ case class DummyCacheTileParams(
   override val dcache: Option[DCacheParams] = Some(params.cache)
 }
 
-class TLNBDCache(val params: TLNBDCacheParams)
+/** `noProbes`: the cache is a TL-UL client behind TLCToTLULNode (TLULNBDCache), so no B-channel probe can reach it
+  * and its Acquire is a plain Get. Features that rely on that (fullLineWriteNoFetch) are enabled only then. */
+class TLNBDCache(val params: TLNBDCacheParams, val noProbes: Boolean = false)
                 (implicit p: Parameters) extends LazyModule {
 
   val beatBytes = params.cache.blockBytes
@@ -146,7 +152,8 @@ class TLNBDCache(val params: TLNBDCacheParams)
 
   val nbdCache = LazyModule(new MuonNonBlockingDCache(params.id, params.flushAddr.isDefined, params.cleanRelease,
     params.incoherent, params.refillForwardSlots, params.prefetchDistance > 0, params.twoPortMeta,
-    params.preciseVictimNack && params.incoherent, params.multiMissPerSet)(q))
+    params.preciseVictimNack && params.incoherent, params.multiMissPerSet,
+    writeNoFetch = params.fullLineWriteNoFetch && noProbes)(q))
 
   val outNode = nbdCache.node
   override lazy val module = new TLNBDCacheModule(this)(q)

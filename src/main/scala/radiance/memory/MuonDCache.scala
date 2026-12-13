@@ -33,8 +33,8 @@ import freechips.rocketchip.util._
  * set to 0, since it will be regenerated on use. we however must store the mask alongside
  * the data, which is the purpose of the MaskMSHRFile, and all the additional logic. */
 
-class MaskMSHRFile(multiMiss: Boolean = false)(implicit edge: TLEdgeOut, p: Parameters)
-    extends MuonMSHRFile(multiMiss) {
+class MaskMSHRFile(multiMiss: Boolean = false, writeNoFetch: Boolean = false)(implicit edge: TLEdgeOut, p: Parameters)
+    extends MuonMSHRFile(multiMiss, writeNoFetch) {
   val sdqMask = Mem(cfg.nSDQ, UInt(coreDataBytes.W))
   when (sdq_enq) {
     sdqMask(sdq_alloc_id) := io.req.bits.mask
@@ -292,7 +292,10 @@ class MuonNonBlockingDCache(staticIdForMetadataUseOnly: Int,
                             val prefetchTrigger: Boolean = false,
                             val twoPortMeta: Boolean = false,
                             val preciseVictimNack: Boolean = false,
-                            val multiMissPerSet: Boolean = false)(implicit p: Parameters)
+                            val multiMissPerSet: Boolean = false,
+                            // full-line store misses skip the fetch; only for a TL-UL client cache, whose
+                            // Acquire is a plain Get (see "full-line write misses")
+                            val writeNoFetch: Boolean = false)(implicit p: Parameters)
   extends HellaCache(staticIdForMetadataUseOnly) {
 
   override lazy val module = new MuonNonBlockingDCacheModule(this)
@@ -327,7 +330,7 @@ class MuonNonBlockingDCacheModule(outer: MuonNonBlockingDCache) extends HellaCac
   val prober = Module(new ProbeUnit)
   require(!outer.multiMissPerSet || (outer.incoherent && outer.preciseVictimNack),
     "several misses per set need an incoherent cache with precise victim nacks")
-  val mshrs = Module(new MaskMSHRFile(outer.multiMissPerSet))
+  val mshrs = Module(new MaskMSHRFile(outer.multiMissPerSet, outer.writeNoFetch))
   // a replay answered from the refill forwarding buffer this cycle (see "refill forwarding")
   val replayFwd = WireDefault(false.B)
 
@@ -574,6 +577,19 @@ class MuonNonBlockingDCacheModule(outer: MuonNonBlockingDCache) extends HellaCac
   mshrs.io.req.bits.old_meta := Mux(s2_tag_match, L1Metadata(s2_repl_meta.tag, s2_hit_state), s2_repl_meta)
   mshrs.io.req.bits.way_en := Mux(s2_tag_match, s2_tag_match_way, s2_replaced_way_en)
   mshrs.io.req.bits.data := s2_req.data
+  // full-line write misses (writeNoFetch)
+  //
+  // A coalesced warp store usually writes a whole line (16 lanes x 4 B), and on a miss rocket's MSHR still
+  // fetched that line (TL-UL: a Get through the cluster L1 and the GPU L2, from DRAM for a fresh output
+  // buffer) only to overwrite every byte of it. The miss then held an MSHR and an in-flight slot for a full
+  // memory round trip, and the read took DRAM bandwidth. A plain store (M_XWR) whose byte mask covers the line
+  // now allocates its MSHR without the fetch (MuonMSHR writeNoFetch): the line becomes valid and dirty when
+  // the store replays. The dirty mask becomes all ones, so the writeback is a PutFullData (TLCToTLULNode),
+  // which the next level handles the same way and the GPU L2 (InclusiveCache) takes without a DRAM read.
+  // Partial stores, AMOs and reads take the fetch as before.
+  mshrs.reqFullLine := (if (outer.writeNoFetch) s2_req.cmd === M_XWR &&
+                          lineMask(s2_req.addr, s2_req.mask) === ((BigInt(1) << cacheBlockBytes) - 1).U
+                        else false.B)
   when (mshrs.io.req.fire) { replacer.miss }
   tl_out.a <> mshrs.io.mem_acquire
 

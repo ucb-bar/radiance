@@ -19,6 +19,33 @@ class WithDRAMChannelBeatBytes(beatBytes: Int) extends Config((site, here, up) =
   case RadianceMemRegionsKey => up(RadianceMemRegionsKey).map(_.copy(beatBytes = beatBytes))
 })
 
+/** DRAM channel AXI data width of the GPU L2's channels only (the split L2 cache named "gpu"); every other channel,
+  * the host's included, keeps the width below. Layer above WithDRAMChannelBeatBytes. Lets a FASED channel's port
+  * width set its bandwidth (one beat per cycle) with spec DRAM timings, without slowing the host channel. */
+class WithGPUDRAMChannelBeatBytes(beatBytes: Int) extends Config((site, here, up) => {
+  case RadianceMemRegionsKey => up(RadianceMemRegionsKey).map { rp =>
+    val split = site(radiance.subsystem.SplitL2Key).getOrElse(
+      throw new Exception("WithGPUDRAMChannelBeatBytes needs the split L2 (it finds the GPU channels by cache name)"))
+    val gpu = split.caches.filter(_.name == "gpu").flatMap(_.channels).toSet
+    require(gpu.nonEmpty, "WithGPUDRAMChannelBeatBytes: no L2 cache named gpu")
+    rp.copy(regionBeatBytes = rp.regions.map(r => if (gpu(r)) beatBytes else rp.beatBytes))
+  }
+})
+
+/** Shared read+write bandwidth cap on each GPU L2 channel (the split L2 cache named "gpu"), bytesPerCycle16 / 16
+  * bytes per cycle, set by a TLRateLimiter in front of the channel's AXI port. The port width and the DRAM timings stay
+  * as they are; the cap can be changed at run time with +gpu_mem_chan_rate16=N (0 = off). Layer above
+  * WithRadianceRegionMem / WithDRAMChannelBeatBytes. */
+class WithGPUDRAMChannelRateLimit(bytesPerCycle16: Int, burstBytes: Int = 128) extends Config((site, here, up) => {
+  case RadianceMemRegionsKey => up(RadianceMemRegionsKey).map { rp =>
+    val split = site(radiance.subsystem.SplitL2Key).getOrElse(
+      throw new Exception("WithGPUDRAMChannelRateLimit needs the split L2 (it finds the GPU channels by cache name)"))
+    val gpu = split.caches.filter(_.name == "gpu").flatMap(_.channels).toSet
+    require(gpu.nonEmpty, "WithGPUDRAMChannelRateLimit: no L2 cache named gpu")
+    rp.copy(rateLimited = rp.regions.map(gpu), rateLimit16Default = bytesPerCycle16, rateLimitBurstBytes = burstBytes)
+  }
+})
+
 /** AXI ID bits of every DRAM channel port (AXI4IdIndexer width). WithRadianceRegionMem takes them from the ExtMem
   * below it, so an ExtMem override above it does not reach these ports; set them here. */
 class WithDRAMChannelIdBits(idBits: Int) extends Config((site, here, up) => {

@@ -29,13 +29,23 @@ import freechips.rocketchip.tilelink._
 import freechips.rocketchip.util._
 import org.chipsalliance.cde.config.Parameters
 
-class MuonMSHR(id: Int, multiMiss: Boolean)(implicit edge: TLEdgeOut, p: Parameters) extends L1HellaCacheModule()(p) {
+// Full-line write miss without a fetch (writeNoFetch; TL-UL caches only, see MuonNonBlockingDCacheModule
+// "full-line write misses"): a primary miss whose request is a plain store (M_XWR) writing every byte of the
+// line skips s_refill_req / s_refill_resp. After the victim's writeback (if dirty) and the metadata clear it
+// goes straight to s_meta_write_req with the state a write Grant would give (toT on a write: Dirty), and its
+// replay queue, headed by that store, then overwrites the whole line, so the stale data array contents are
+// never read. Secondary misses join as before (only before the refill would have started); they replay after
+// the store. FF cost: 1 bit per MSHR.
+class MuonMSHR(id: Int, multiMiss: Boolean, writeNoFetch: Boolean = false)(implicit edge: TLEdgeOut, p: Parameters)
+    extends L1HellaCacheModule()(p) {
   val io = IO(new Bundle {
     val req_pri_val    = Input(Bool())
     val req_pri_rdy    = Output(Bool())
     val req_sec_val    = Input(Bool())
     val req_sec_rdy    = Output(Bool())
     val req_bits       = Input(new MSHRReqInternal())
+    // the request is a plain store whose byte mask covers the whole line (writeNoFetch)
+    val req_full_line  = Input(Bool())
 
     val idx_match       = Output(Bool())
     // live and holding the line of io.req_bits.addr (set and tag)
@@ -109,8 +119,17 @@ class MuonMSHR(id: Int, multiMiss: Boolean)(implicit edge: TLEdgeOut, p: Paramet
   when (io.mem_acquire.fire) { // s_refill_req
     state := s_refill_resp
   }
+  // writeNoFetch: this MSHR's primary miss is a full-line store (set at allocation)
+  val noFetch = RegInit(false.B)
   when (state === s_meta_clear && io.meta_write.ready) {
     state := s_refill_req
+    if (writeNoFetch) {
+      when (noFetch) {
+        // the state the TL-UL Grant (toT) would have given; the queued store makes the whole line valid
+        new_coh := ClientMetadata.onReset.onGrant(req.cmd, TLPermissions.toT)
+        state := s_meta_write_req
+      }
+    }
   }
   when (state === s_wb_resp && io.wb_req.ready && acked) {
     state := s_meta_clear
@@ -130,6 +149,8 @@ class MuonMSHR(id: Int, multiMiss: Boolean)(implicit edge: TLEdgeOut, p: Paramet
   when (io.req_pri_val && io.req_pri_rdy) {
     req := io.req_bits
     acked := false.B
+    noFetch := (if (writeNoFetch) io.req_full_line && io.req_bits.cmd === M_XWR && !io.req_bits.tag_match
+                else false.B)
     val old_coh = io.req_bits.old_meta.coh
     val needs_wb = old_coh.onCacheControl(M_FLUSH)._1
     val (is_hit, _, coh_on_hit) = old_coh.onAccess(io.req_bits.cmd)
@@ -206,8 +227,11 @@ class MuonMSHR(id: Int, multiMiss: Boolean)(implicit edge: TLEdgeOut, p: Paramet
   }
 }
 
-class MuonMSHRFile(val multiMiss: Boolean = false)(implicit edge: TLEdgeOut, p: Parameters)
+class MuonMSHRFile(val multiMiss: Boolean = false, val writeNoFetch: Boolean = false)
+                  (implicit edge: TLEdgeOut, p: Parameters)
     extends L1HellaCacheModule()(p) {
+  // io.req is a plain store writing every byte of its line (MuonMSHR writeNoFetch)
+  val reqFullLine = IO(Input(Bool()))
   val io = IO(new Bundle {
     val req = Flipped(Decoupled(new MSHRReq))
     val resp = Decoupled(new HellaCacheResp)
@@ -266,7 +290,8 @@ class MuonMSHRFile(val multiMiss: Boolean = false)(implicit edge: TLEdgeOut, p: 
   io.probe_rdy := true.B
 
   val mshrs = (0 until cfg.nMSHRs) map { i =>
-    val mshr = Module(new MuonMSHR(i, multiMiss))
+    val mshr = Module(new MuonMSHR(i, multiMiss, writeNoFetch))
+    mshr.io.req_full_line := (if (writeNoFetch) reqFullLine else false.B)
 
     idxMatch(i) := mshr.io.idx_match
     lineMatch(i) := mshr.io.line_match

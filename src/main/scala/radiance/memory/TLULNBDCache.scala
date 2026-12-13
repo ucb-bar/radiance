@@ -83,8 +83,14 @@ class TLCToTLULNodeImp(outer: TLCToTLULNode) extends LazyModuleImp(outer) {
       // tlOut.a.bits.data := tlIn.c.bits.data
       // tlOut.a.bits.size := tlIn.c.bits.size
     }
-    // C channel ReleaseData translates to PutPartial, A channel AcquireBlock translates to Get
-    tlOut.a.bits.opcode := Mux(tlIn.c.valid, TLMessages.PutPartialData, TLMessages.Get)
+    // C channel ReleaseData translates to PutPartial, A channel AcquireBlock translates to Get.
+    // A release whose every byte is dirty (e.g. a line a full-line store allocated without a fetch, see
+    // MuonNonBlockingDCacheModule "full-line write misses") goes as PutFullData: the next cache level then takes
+    // it as a full-line write miss too, and the GPU L2 (InclusiveCache) fills a full-block PutFullData miss with
+    // AcquirePerm instead of reading the block from DRAM. Same data, mask, size and source.
+    val relFull = releaseMask.andR && oe.manager.supportsPutFullSafe(tlIn.c.bits.address, tlIn.c.bits.size)
+    tlOut.a.bits.opcode := Mux(tlIn.c.valid, Mux(relFull, TLMessages.PutFullData, TLMessages.PutPartialData),
+                               TLMessages.Get)
     // squash A channel param to 0 (normally represents permission change, we don't want this)
     tlOut.a.bits.param := 0.U
 
@@ -134,7 +140,7 @@ class TLCToTLULNodeImp(outer: TLCToTLULNode) extends LazyModuleImp(outer) {
 class TLULNBDCache(params: TLNBDCacheParams)
                   (implicit p: Parameters) extends LazyModule {
 
-  val tlnbdCache = LazyModule(new TLNBDCache(params))
+  val tlnbdCache = LazyModule(new TLNBDCache(params, noProbes = true))
 
   val beatBytes = params.cache.blockBytes
   val inNode = tlnbdCache.inNode
