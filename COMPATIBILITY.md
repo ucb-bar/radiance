@@ -16,6 +16,7 @@ submodule commit then).
 
 | Radiance (from) | Gemmini | radiance-kernels | rocket-chip | rocket-chip-inclusive-cache | FireSim | Date | Notes |
 |---|---|---|---|---|---|---|---|
+| `289f68c` | `bde9f99` (branch `firesim-hbm`) | `5a64b9a` (branch `main`) | `fdb442b74` (fork, branch `hbm-radiance`) | `78db8ea` (fork, branch `hbm-radiance`) | `70e5a73e7` (fork, branch `hbm-radiance`) | 2026-12-13 | The A100 FPGA bitstreams `A100D1aMG`, `A100D1bMG`, `A100D2aRL`, `A100D2bRL` (see "A100 bitstreams (row `289f68c`)" below). Radiance: write-validate MuonDCache / MSHR, deeper LSU buffers, Gemmini command FIFO 16 and RS store queue 16 (`WithRadianceMxGemmini` defaults), `WithGPUDRAMChannelBeatBytes`, and `WithGPUDRAMChannelRateLimit` (`TLRateLimiter`, run-time `+gpu_mem_chan_rate16`). radiance-kernels `5a64b9a`: `hpc/sgemm` (Gemmini-DMA staging), `hpc/stream_dma`, llama_e2e softcap LUT and half-tile decode attention. Measured on the FPGAs (all outputs checked): STREAM triad via DMA 20.4 / 25.6 / 8.0 / 8.0 B/cycle (D1aMG / D1bMG / D2aRL / D2bRL); SGEMM 2048^3 30.7 / 30.7 / 30.0 / 30.3 % of FMA peak; gemma2 prefill 87.7 % (D1) / 82.6 % (D2) Gemmini utilization; llama7b decode 130.0M / 128.2M / 161.5M / 163.4M cycles. |
 | `af0556d` | `bde9f99` (branch `firesim-hbm`) | `75253f8` (branch `main`) | `fdb442b74` (fork, branch `hbm-radiance`) | `78db8ea` (fork, branch `hbm-radiance`) | `70e5a73e7` (fork, branch `hbm-radiance`) | 2026-12-02 | FireSim HBM memory-bandwidth configs (2 SMs, split GPU L2, line-gather Gemmini DMA) and the A100-balance configs; see "FireSim HBM setup" below. Gemmini `bde9f99` merges `gemmini-mx-cleanup` (`104b525`) into `firesim-hbm` and adds the load DMA line gather; `mxgen` at `51d37b7`. Needs the rocket-chip, inclusive-cache and FireSim forks, and the chipyard configs below. Measured on VCS metasim (warm, both SMs): `...Mem8BVoqGatherConfig` (4 x 8 B/cycle) ldloop 32.5 B/cycle, gemmld_mgb (`kernels/nightly/gemmld_mgb`, KS=16) 29.7 B/cycle; `A100D1a` 25.4 / 23.0; `A100D1b` 31.8 / 29.2; `A100D2a` / `A100D2b` hang (no kernel finishes in 20M cycles). |
 | `01f9c8a` | `3138866` (branch `gemmini-mx-cleanup`) | `d512bb6` (branch `main`) | — | — | — | 2026-11-05 | Removed legacy TL nodes for compatibility with gemmini. |
 | `546c8b3` | `87e22f1` (branch `firesim-hbm`) | `d512bb6` (branch `main`) | — | — | — | 2026-10-30 | `RadianceHBMConfig` (`WithRadianceHBMCaches`, from `f9ac9ae`): 64 B lines, cluster L1 incoherent in 4 banks. Kernels for it: `HBM4=1` (hash 16 parts / 2 channels per slice / unit 64 / set stride 64, `MU_L1_BANKS=4`), and every kernel must publish GPU results with `mu_l1_flush` (radiance-kernels `nightly_kernel_end` and llama_e2e phases do). Kernels built for the earlier `RadianceHBMConfig` (unit 32, coherent L1) do not run on it. Verified on VCS, 4 SMs, every cluster checking the whole output: fa_mxfp8_sr_hbm, gemm_mx fp8 512, rmsnorm, layernorm, gelu pass; memstress 52 B/cycle (41 % of the 16 GPU channels). llama_e2e compiles for `HBM4=1` but is not run.  |
@@ -25,6 +26,43 @@ submodule commit then).
 | `d1cbf8b` | `754def1` (branch `firesim-hbm`) | `8b06cfa` (branch `main`) | — | — | — | 2026-10-09 | Adds `RadianceFP4HBMConfig` (`RadianceHBMConfig`'s memory system, MXFP4-only Gemmini): the config for MXFP4 kernels (`gemm_mx FMT=fp4`).  |
 | `01ddc7f` | `754def1` (branch `firesim-hbm`) | `8b06cfa` (branch `main`) | — | — | — | 2026-10-09 | `RadianceHBMConfig` uses the E4M3 MxGemmini (SPAD_REQUANT, loop retire counter): flash attention is `fa_mxfp8_sr`. MXFP4 kernels no longer run on `RadianceHBMConfig`.  |
 | `83461e8` | `754def1` (branch `firesim-hbm`) | `38b3425` (branch `main`) | — | — | — | 2026-10-09 | Split host/GPU L2 and GPU address hash (`RadianceHBMConfig`). For `+loadmem` on `RadianceHBMConfig`, build kernels with `MU_ADDR_HASH=1`.  |
+
+## A100 bitstreams (row `289f68c`)
+
+Everything in "FireSim HBM setup" below still applies; these are the additions.
+
+### Chipyard configs
+
+Add to `TargetConfigs.scala` (chipyard `graphics` does not have them). `WithRadianceA100D1a` .. `D2b` are the
+`A100D1a` .. `A100D2b` layers of the configs below, factored out so the VCS DRAM configs can reuse them.
+
+```scala
+// D2a / D2b with a shared read+write cap per GPU channel (TLRateLimiter) instead of tCCD: 8 B ports, spec HBM2
+// timings, reads plus writes limited to 4 B/cycle (D2a, 2 channels) / 2 B/cycle (D2b, 4 channels).
+class FireSimE4M3MxGemminiTwoClusterHBMRadianceA100D2aRLConfig extends Config(
+  new chipyard.WithGPUDRAMChannelRateLimit(4 * 16) ++ new FireSimE4M3MxGemminiTwoClusterHBMRadianceA100D2aConfig)
+class FireSimE4M3MxGemminiTwoClusterHBMRadianceA100D2bRLConfig extends Config(
+  new chipyard.WithGPUDRAMChannelRateLimit(2 * 16) ++ new FireSimE4M3MxGemminiTwoClusterHBMRadianceA100D2bConfig)
+// D1a / D1b rebuilt on this Radiance commit; separate names keep the older D1a / D1b build directories.
+class FireSimE4M3MxGemminiTwoClusterHBMRadianceA100D1aMGConfig extends Config(
+  new FireSimE4M3MxGemminiTwoClusterHBMRadianceA100D1aConfig)
+class FireSimE4M3MxGemminiTwoClusterHBMRadianceA100D1bMGConfig extends Config(
+  new FireSimE4M3MxGemminiTwoClusterHBMRadianceA100D1bConfig)
+```
+
+All four use `PLATFORM_CONFIG` `WithAutoCounter_HBM2Sched16GBSingleChannelReads256_BaseCorigineMimicTurboGTConfig`.
+
+### Running
+
+* Kernels: `PRESET=2sm_hbm_v3 OCC=2`, `MU_ADDR_HASH_SLICES=2` for `A100D1aMG` / `A100D2aRL`, `4` for `A100D1bMG` /
+  `A100D2bRL`.
+* Plusargs, for every GPU model `i`: `+mm_pcAddr_offset_i=6 +mm_bankAddr_offset_i=7 +mm_rowAddr_offset_i=15`, plus
+  `+mm_hbmTimings_tCCDS_i=16 +mm_hbmTimings_tCCDL_i=16` on `A100D1bMG` only, plus
+  `+mm_useHardwareDefaultRuntimeSettings_j` for every model `j`. The RL configs need no tCCD: the rate limiter's
+  compiled-in cap sets their channel rate.
+* Keep the host program's `.text` under 0x4000 (16 KiB). A larger host moves `.data` / `.htif`, and the run then hangs
+  with no UART output (the harness may still report it as passed, with no `kernel_cycles`).
+* The `A100D2a` / `A100D2b` hang listed under "Known issues" below does not affect `A100D2aRL` / `A100D2bRL`.
 
 ## FireSim HBM setup (row `af0556d`)
 
